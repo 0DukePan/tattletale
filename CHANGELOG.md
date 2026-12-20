@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **DNS refreshes survive the store.** The in-memory and SQLite stores clamped
+  `first_seen` to the earliest sighting, undoing the resolver-refresh rule the
+  cache tracker implements. A TTL increase now advances `first_seen`, a stale
+  snapshot cannot move it backwards, and a reconnecting client matches its
+  refreshed name in the real watch loop instead of only in the benchmark.
+- **Unreadable processes are counted, not dropped.** The Windows collector
+  skipped connections whose owning pid had no readable image path, contradicting
+  the methodology. They are now recorded under a stable `unknown process (pid N)`
+  identity, so the connection is still in totals and the receipt.
+- **One connection is counted once.** SQLite per-app and per-site queries joined
+  `conn` to `attribution` and summed `opens` once per candidate domain, inflating
+  counts for shared CDN addresses while the memory store counted the connection
+  once. Attribution rows now carry a deterministic `rank`; queries use the
+  primary (`rank = 0`) candidate, both stores agree, stale candidates are cleared
+  on re-resolve, and existing databases are migrated with ranks assigned.
+- **The live view counts the whole window.** Its headline connections, apps and
+  flagged totals were computed from only the top ten displayed rows, so a fleet
+  of more than ten applications under-reported. They now come from the store
+  totals; the table still shows the top ten.
+- Store contract tests now cover DNS refresh, multi-candidate counting and the
+  rank migration on both backends.
+
 ### Added
 
 - **`tattle bench`** — measures precision, recall and accuracy against nine

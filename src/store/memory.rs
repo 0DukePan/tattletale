@@ -113,11 +113,11 @@ impl Store for MemoryStore {
             let key = (record.host.clone(), record.ip.clone());
             match self.dns.get_mut(&key) {
                 Some(existing) => {
-                    // Keep the earliest sighting: that is when the name was
-                    // resolved, which is what the engine scores against.
-                    if record.first_seen < existing.first_seen {
-                        existing.first_seen = record.first_seen;
-                    }
+                    // The tracker advances first_seen when the resolver refreshes
+                    // an entry (TTL goes up), and that new time is the one that
+                    // explains later connections. A stale snapshot arriving out
+                    // of order must not move the resolution backwards.
+                    existing.first_seen = existing.first_seen.max(record.first_seen);
                     existing.last_seen = existing.last_seen.max(record.last_seen);
                     existing.ttl = record.ttl;
                     existing.section = existing.section.max(record.section);
@@ -211,7 +211,7 @@ impl Store for MemoryStore {
                 if let Some((host, _)) = rows.first() {
                     sites.push(site_of(host));
                     if self.is_tracked(host) {
-                        tracked += 1;
+                        tracked += conn.opens as u64;
                     }
                 }
             }
@@ -247,7 +247,7 @@ impl Store for MemoryStore {
                     };
                     let (host, tier) = attr;
                     if self.is_tracked(host) {
-                        tracked += 1;
+                        tracked += conn.opens as u64;
                     }
                     let entry =
                         sites

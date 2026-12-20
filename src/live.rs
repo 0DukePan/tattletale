@@ -67,6 +67,8 @@ pub struct Frame {
     pub elapsed: Duration,
     pub connections: usize,
     pub apps: Vec<AppRow>,
+    /// All applications in the window, not only the rows the table displays.
+    pub app_count: u64,
     pub named: u64,
     pub total: u64,
     pub flagged: u64,
@@ -149,11 +151,8 @@ impl Frame {
                 Style::Dim,
             ),
             ("  |  ".to_string(), Style::Dim),
-            (self.apps.len().to_string(), Style::Normal),
-            (
-                format!(" {}", noun(self.apps.len() as u64, "app")),
-                Style::Dim,
-            ),
+            (self.app_count.to_string(), Style::Normal),
+            (format!(" {}", noun(self.app_count, "app")), Style::Dim),
             ("  |  ".to_string(), Style::Dim),
             (
                 self.flagged.to_string(),
@@ -362,6 +361,7 @@ where
         elapsed: Duration::ZERO,
         connections: 0,
         apps: Vec::new(),
+        app_count: 0,
         named: 0,
         total: 0,
         flagged: 0,
@@ -434,17 +434,22 @@ where
     N: crate::watch::NameSource,
 {
     let store = watcher.store();
-    let apps = store.app_rows(now - WINDOW_SECONDS, MAX_ROWS)?;
+    let since = now - WINDOW_SECONDS;
+    let apps = store.app_rows(since, MAX_ROWS)?;
+    let totals = store.totals(since)?;
 
     // Coverage comes from the same health rule the receipt uses, so the live
     // view and the receipt never disagree about how much is explained.
-    let events = store.events(now - WINDOW_SECONDS, 20_000)?;
+    let events = store.events(since, 20_000)?;
     let health = crate::health::assess(&events);
 
     Ok(Frame {
         elapsed,
-        connections: apps.iter().map(|a| a.connections as usize).sum(),
-        flagged: apps.iter().map(|a| a.tracked).sum(),
+        // Headline counts come from the whole window, not from the ten rows the
+        // table is allowed to display.
+        connections: totals.connections as usize,
+        flagged: totals.tracked,
+        app_count: totals.apps,
         named: health.named,
         total: health.total,
         apps,
@@ -485,6 +490,7 @@ mod tests {
             elapsed: Duration::from_secs(83),
             connections: apps.iter().map(|a| a.connections as usize).sum(),
             flagged: apps.iter().map(|a| a.tracked).sum(),
+            app_count: apps.len() as u64,
             named: 10,
             total: 14,
             apps,
@@ -522,6 +528,20 @@ mod tests {
         assert!(lines[1].contains("connections"), "got {:?}", lines[1]);
         assert!(lines[1].contains("flagged"), "got {:?}", lines[1]);
         assert!(lines[1].contains("named"), "got {:?}", lines[1]);
+    }
+
+    #[test]
+    fn headline_counts_are_not_capped_by_the_ten_displayed_rows() {
+        let mut f = frame(vec![app("chrome.exe", 12, 3, Tier::High)]);
+        f.connections = 99;
+        f.app_count = 42;
+        f.flagged = 7;
+
+        let text = f.render();
+        let summary = text.lines().nth(1).expect("summary line");
+        assert!(summary.contains("99 connections"), "got {summary:?}");
+        assert!(summary.contains("42 apps"), "got {summary:?}");
+        assert!(summary.contains("7 flagged"), "got {summary:?}");
     }
 
     #[test]

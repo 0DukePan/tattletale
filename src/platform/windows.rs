@@ -151,26 +151,37 @@ impl Collector {
 
         let mut samples = Vec::with_capacity(rows.len());
         for row in rows {
-            if row.proto == Proto::Udp {
-                continue;
+            if let Some(sample) = self.sample_for(row, now, at) {
+                samples.push(sample);
             }
-            if row.pid == self.own_pid {
-                // Observing yourself is noise, not evidence.
-                continue;
-            }
-            let Some(proc) = self.process(row.pid, now) else {
-                continue;
-            };
-            samples.push(Sample {
-                at,
-                app_path: proc.path.clone(),
-                app_name: proc.name.clone(),
-                ip: row.ip,
-                port: row.port,
-                proto: row.proto,
-            });
         }
         Ok(samples)
+    }
+
+    /// Turn one raw row into a sample, keeping the connection even when its
+    /// owning process cannot be opened. The image path is unknown; the traffic
+    /// is real and must not silently disappear from the receipt.
+    fn sample_for(&mut self, row: RawConn, now: Instant, at: i64) -> Option<Sample> {
+        if row.proto == Proto::Udp {
+            return None;
+        }
+        if row.pid == self.own_pid {
+            // Observing yourself is noise, not evidence.
+            return None;
+        }
+
+        let (app_path, app_name) = match self.process(row.pid, now) {
+            Some(proc) => (proc.path.clone(), proc.name.clone()),
+            None => unknown_process(row.pid),
+        };
+        Some(Sample {
+            at,
+            app_path,
+            app_name,
+            ip: row.ip,
+            port: row.port,
+            proto: row.proto,
+        })
     }
 
     /// Every connection row, unfiltered. Exposed for `tattle --dump-raw`, the
@@ -234,6 +245,16 @@ impl Collector {
     pub fn gc(&mut self, live: &[u32]) {
         self.proc_cache.retain(|pid, _| live.contains(pid));
     }
+}
+
+/// The stable identity given to a connection whose owning process cannot be
+/// opened (for example, another user's process). The pid still identifies who
+/// opened it in the OS table; only the image path is unknown.
+pub fn unknown_process(pid: u32) -> (String, String) {
+    (
+        format!("unknown-process://{pid}"),
+        format!("unknown process (pid {pid})"),
+    )
 }
 
 /// Whether a row can represent traffic to a remote host.
@@ -745,6 +766,32 @@ mod tests {
                 "{addr} is not a valid address"
             );
         }
+    }
+
+    #[test]
+    fn an_unopenable_process_is_counted_as_unknown_not_dropped() {
+        // A pid that cannot be opened must still yield a sample: the connection
+        // happened, and a privacy receipt that silently drops it is undercounting.
+        let mut collector = Collector::new();
+        let row = RawConn {
+            pid: u32::MAX,
+            ip: "8.8.8.8".into(),
+            port: 443,
+            proto: Proto::Tcp,
+            state: TCP_ESTABLISHED,
+            local_ip: "192.168.1.10".into(),
+        };
+
+        let sample = collector
+            .sample_for(row, Instant::now(), 123)
+            .expect("an unopenable process must not drop its connection");
+        assert_eq!(sample.at, 123);
+        assert_eq!(sample.ip, "8.8.8.8");
+        assert_eq!(sample.app_path, format!("unknown-process://{}", u32::MAX));
+        assert_eq!(
+            sample.app_name,
+            format!("unknown process (pid {})", u32::MAX)
+        );
     }
 
     #[test]

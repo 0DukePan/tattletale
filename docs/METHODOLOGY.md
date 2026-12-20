@@ -202,9 +202,10 @@ and by the collector's own tests instead.
 - The *content* of anything. No packet capture, no TLS interception, no SNI
   inspection. It reads metadata the operating system already keeps.
 - Anything historical. There is no retroactive record; it starts at zero.
-- Connections owned by processes it cannot open. On the development machine,
-  about two of seven pids had no readable image path. They are counted as
-  unknown processes rather than dropped.
+- Connections owned by processes whose image path cannot be opened. On the
+  development machine, about two of seven pids had no readable image path. Their
+  connections are still counted, under an explicit `unknown process (pid N)`
+  identity, rather than dropped.
 
 ## Verifying these claims
 

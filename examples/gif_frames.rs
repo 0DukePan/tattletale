@@ -123,6 +123,7 @@ fn main() {
         let frame = tattletale::live::Frame {
             elapsed: Duration::from_secs(tick as u64),
             connections,
+            app_count: apps.len() as u64,
             flagged: apps.iter().map(|a| a.tracked).sum(),
             named: health.named,
             total: health.total,

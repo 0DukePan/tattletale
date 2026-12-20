@@ -4,8 +4,10 @@
 //! ships. If they diverge, tests pass and the product is wrong. Every assertion
 //! here runs twice, once against each backend.
 
-use tattletale::model::{Category, DnsRecord, DnsSection, DnsSource, Proto, Sample};
-use tattletale::resolve;
+use tattletale::model::{
+    Attribution, Category, DnsRecord, DnsSection, DnsSource, Proto, Sample, Tier,
+};
+use tattletale::resolve::{self, Decision};
 use tattletale::store::{memory::MemoryStore, sqlite::SqliteStore, Store};
 
 fn sample(at: i64, app: &str, ip: &str, port: u16) -> Sample {
@@ -75,15 +77,30 @@ fn check_with<S: Store>(mut store: S) {
         .record(&[sample(205, "chrome", "1.2.3.4", 443)])
         .unwrap();
 
-    // --- DNS merge keeps the earliest sighting ---
+    // --- DNS merge keeps the latest resolution and never regresses ---
+    store
+        .record_dns(&[dns("api.example.com", "1.2.3.4", 200)])
+        .unwrap();
     store
         .record_dns(&[dns("api.example.com", "1.2.3.4", 199)])
         .unwrap();
     let obs = store.observations(210, 90).unwrap();
     assert_eq!(obs.len(), 1);
     assert_eq!(
-        obs[0].first_seen, 199,
-        "the earliest resolution is the true one"
+        obs[0].first_seen, 200,
+        "a stale snapshot must not move the resolution backwards"
+    );
+
+    // The resolver refreshed the entry (TTL went up): its new first_seen is the
+    // one that explains the reconnection, and the store must keep it.
+    store
+        .record_dns(&[dns("api.example.com", "1.2.3.4", 205)])
+        .unwrap();
+    let obs = store.observations(210, 90).unwrap();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(
+        obs[0].first_seen, 205,
+        "a refreshed resolution must advance first_seen"
     );
 
     // --- observations are windowed ---
@@ -174,14 +191,85 @@ fn backends_agree_on_the_same_input() {
     assert_eq!(memory.1, 2, "two applications");
 }
 
+/// One connection with several candidate domains is still one connection.
+/// Neither the per-app counts nor the totals may be multiplied by candidates.
+fn check_multi_candidate_with<S: Store>(mut store: S) {
+    let first = store
+        .record(&[sample(100, "chrome", "1.2.3.4", 443)])
+        .unwrap();
+    let conn_id = first[0].id;
+    store.record(&[]).unwrap();
+    let reopened = store
+        .record(&[sample(110, "chrome", "1.2.3.4", 443)])
+        .unwrap();
+    assert_eq!(reopened[0].opens, 2, "the tuple opened twice");
+
+    store
+        .set_category("a.cdn.example", Category::Tracker)
+        .unwrap();
+
+    let decision = Decision {
+        conn_id,
+        tier: Tier::Probable,
+        method: "multiple-candidates".into(),
+        at: 110,
+        attributions: vec![
+            Attribution {
+                conn_id,
+                host: "a.cdn.example".into(),
+                site: "cdn.example".into(),
+                tier: Tier::Probable,
+                method: "multiple-candidates".into(),
+                at: 110,
+            },
+            Attribution {
+                conn_id,
+                host: "b.cdn.example".into(),
+                site: "cdn.example".into(),
+                tier: Tier::Probable,
+                method: "multiple-candidates".into(),
+                at: 110,
+            },
+        ],
+    };
+    store.save_attributions(&[decision]).unwrap();
+
+    let apps = store.app_rows(0, 10).unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(
+        apps[0].connections, 2,
+        "candidate rows must not multiply the open count"
+    );
+    assert_eq!(apps[0].sites, 1, "one primary site per connection");
+    assert_eq!(
+        apps[0].tracked, 2,
+        "flagged opens count once per connection"
+    );
+    assert_eq!(apps[0].top_sites.len(), 1);
+    assert_eq!(apps[0].top_sites[0].site, "cdn.example");
+    assert_eq!(apps[0].top_sites[0].connections, 2);
+
+    let sites = store.site_rows(0, 10).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].site, "cdn.example");
+    assert_eq!(sites[0].connections, 2);
+
+    let totals = store.totals(0).unwrap();
+    assert_eq!(totals.connections, 2);
+    assert_eq!(totals.sites, 1);
+    assert_eq!(totals.tracked, 2);
+}
+
 #[test]
 fn memory_store_honours_the_contract() {
     check_with(MemoryStore::new());
+    check_multi_candidate_with(MemoryStore::new());
 }
 
 #[test]
 fn sqlite_store_honours_the_contract() {
     check_with(SqliteStore::open_in_memory().expect("in-memory sqlite"));
+    check_multi_candidate_with(SqliteStore::open_in_memory().expect("in-memory sqlite"));
 }
 
 #[test]
@@ -199,6 +287,61 @@ fn sqlite_persists_across_reopen() {
         store.totals(0).unwrap().connections,
         1,
         "a receipt must survive a restart"
+    );
+}
+
+#[test]
+fn sqlite_migrates_a_database_without_attribution_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE attribution (
+                 conn_id INTEGER NOT NULL,
+                 host TEXT NOT NULL,
+                 site TEXT NOT NULL,
+                 tier INTEGER NOT NULL,
+                 method TEXT NOT NULL,
+                 at INTEGER NOT NULL,
+                 PRIMARY KEY(conn_id, host)
+             );
+             INSERT INTO attribution VALUES (7, 'b.example', 'example', 1, 'multiple-candidates', 10);
+             INSERT INTO attribution VALUES (7, 'a.example', 'example', 1, 'multiple-candidates', 10);",
+        )
+        .unwrap();
+    }
+
+    let _store = SqliteStore::open(&path).expect("a v0.1.1 database must open");
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let has_rank: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('attribution') WHERE name = 'rank'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_rank, 1, "the migration must add the rank column");
+
+    let a_rank: i64 = conn
+        .query_row(
+            "SELECT rank FROM attribution WHERE host = 'a.example'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let b_rank: i64 = conn
+        .query_row(
+            "SELECT rank FROM attribution WHERE host = 'b.example'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (a_rank, b_rank),
+        (0, 1),
+        "existing candidates must get deterministic unique ranks"
     );
 }
 

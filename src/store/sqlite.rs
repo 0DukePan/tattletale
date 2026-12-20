@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS attribution (
     tier        INTEGER NOT NULL,
     method      TEXT    NOT NULL,
     at          INTEGER NOT NULL,
+    rank        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(conn_id, host)
 );
 
@@ -114,8 +115,36 @@ impl SqliteStore {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        ensure_attribution_rank(&conn)?;
         Ok(Self { conn })
     }
+}
+
+/// Databases created before the `rank` column existed get it added, with
+/// existing candidate rows ordered deterministically so `rank = 0` still names
+/// exactly one primary attribution per connection.
+fn ensure_attribution_rank(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    let mut statement = conn.prepare("PRAGMA table_info(attribution)")?;
+    let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+    let mut has_rank = false;
+    for name in names {
+        if name? == "rank" {
+            has_rank = true;
+            break;
+        }
+    }
+    drop(statement);
+
+    if !has_rank {
+        conn.execute_batch(
+            "ALTER TABLE attribution ADD COLUMN rank INTEGER NOT NULL DEFAULT 0;
+             UPDATE attribution SET rank = (
+                 SELECT COUNT(*) FROM attribution earlier
+                 WHERE earlier.conn_id = attribution.conn_id AND earlier.host < attribution.host
+             );",
+        )?;
+    }
+    Ok(())
 }
 
 impl Store for SqliteStore {
@@ -220,7 +249,7 @@ impl Store for SqliteStore {
                 "INSERT INTO dns_obs (host, ip, rtype, section, ttl, first_seen, last_seen, source)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(host, ip, rtype) DO UPDATE SET
-                    first_seen = MIN(first_seen, excluded.first_seen),
+                    first_seen = MAX(first_seen, excluded.first_seen),
                     last_seen  = MAX(last_seen, excluded.last_seen),
                     ttl        = excluded.ttl,
                     section    = MAX(section, excluded.section)",
@@ -272,10 +301,13 @@ impl Store for SqliteStore {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO attribution (conn_id, host, site, tier, method, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(conn_id, host) DO UPDATE SET tier = excluded.tier, method = excluded.method",
+                "INSERT INTO attribution (conn_id, host, site, tier, method, at, rank)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(conn_id, host) DO UPDATE SET
+                    tier = excluded.tier, method = excluded.method,
+                    at = excluded.at, rank = excluded.rank",
             )?;
+            let mut clear = tx.prepare("DELETE FROM attribution WHERE conn_id = ?1")?;
             let mut domain = tx.prepare(
                 "INSERT OR IGNORE INTO domain (host, site, category) VALUES (?1, ?2, 'unknown')",
             )?;
@@ -287,7 +319,10 @@ impl Store for SqliteStore {
             )?;
 
             for decision in decisions {
-                for attribution in &decision.attributions {
+                // A new decision replaces the previous candidate list rather than
+                // accumulating stale hosts, exactly as the memory store does.
+                clear.execute([decision.conn_id])?;
+                for (rank, attribution) in decision.attributions.iter().enumerate() {
                     stmt.execute(rusqlite::params![
                         attribution.conn_id,
                         attribution.host,
@@ -295,6 +330,7 @@ impl Store for SqliteStore {
                         attribution.tier.as_int(),
                         attribution.method,
                         attribution.at,
+                        rank as i64,
                     ])?;
                     domain.execute(rusqlite::params![attribution.host, attribution.site])?;
                 }
@@ -382,15 +418,17 @@ impl Store for SqliteStore {
         )?;
         let sites: i64 = self.conn.query_row(
             "SELECT COUNT(DISTINCT a.site) FROM attribution a
-             JOIN conn c ON c.id = a.conn_id WHERE c.last_at >= ?1",
+             JOIN conn c ON c.id = a.conn_id
+             WHERE c.last_at >= ?1 AND a.rank = 0",
             [since],
             |r| r.get(0),
         )?;
         let tracked: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT a.conn_id) FROM attribution a
+            "SELECT COALESCE(SUM(c.opens), 0) FROM attribution a
              JOIN conn c ON c.id = a.conn_id
              JOIN domain d ON d.host = a.host
-             WHERE c.last_at >= ?1 AND d.category IN ('tracker','ads','analytics')",
+             WHERE c.last_at >= ?1 AND a.rank = 0
+               AND d.category IN ('tracker','ads','analytics')",
             [since],
             |r| r.get(0),
         )?;
@@ -406,15 +444,24 @@ impl Store for SqliteStore {
     fn app_rows(&self, since: i64, limit: usize) -> anyhow::Result<Vec<AppRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT p.id, p.path, p.name, p.friendly,
-                    COALESCE(SUM(c.opens), 0) AS conns,
-                    COUNT(DISTINCT a.site)     AS sites,
-                    COALESCE(SUM(CASE WHEN d.category IN ('tracker','ads','analytics') THEN c.opens ELSE 0 END), 0) AS tracked,
-                    COALESCE(MAX(a.tier), 0)   AS tier
+                    COALESCE(agg.conns, 0)   AS conns,
+                    COALESCE(agg.sites, 0)   AS sites,
+                    COALESCE(agg.tracked, 0) AS tracked,
+                    COALESCE(agg.tier, 0)    AS tier
              FROM app p
-             JOIN conn c ON c.app_id = p.id AND c.last_at >= ?1
-             LEFT JOIN attribution a ON a.conn_id = c.id
-             LEFT JOIN domain d ON d.host = a.host
-             GROUP BY p.id
+             JOIN (
+                 SELECT c.app_id,
+                        SUM(c.opens) AS conns,
+                        COUNT(DISTINCT a.site) AS sites,
+                        COALESCE(SUM(CASE WHEN d.category IN ('tracker','ads','analytics')
+                                          THEN c.opens ELSE 0 END), 0) AS tracked,
+                        COALESCE(MAX(a.tier), 0) AS tier
+                 FROM conn c
+                 LEFT JOIN attribution a ON a.conn_id = c.id AND a.rank = 0
+                 LEFT JOIN domain d ON d.host = a.host
+                 WHERE c.last_at >= ?1
+                 GROUP BY c.app_id
+             ) agg ON agg.app_id = p.id
              ORDER BY conns DESC, p.name
              LIMIT ?2",
         )?;
@@ -451,6 +498,7 @@ impl Store for SqliteStore {
              FROM attribution a
              JOIN conn c ON c.id = a.conn_id AND c.last_at >= ?1
              LEFT JOIN domain d ON d.host = a.host
+             WHERE a.rank = 0
              GROUP BY a.site
              ORDER BY conns DESC, a.site
              LIMIT ?2",
@@ -470,12 +518,11 @@ impl Store for SqliteStore {
         // One row per connection, not per attribution: a connection that had
         // three candidate names is still one connection on the chart.
         let mut stmt = self.conn.prepare(
-            "SELECT p.name, MIN(a.site), c.last_open_at, COALESCE(MAX(a.tier), 0), c.ip, c.port
+            "SELECT p.name, a.site, c.last_open_at, COALESCE(a.tier, 0), c.ip, c.port
              FROM conn c
              JOIN app p ON p.id = c.app_id
-             LEFT JOIN attribution a ON a.conn_id = c.id
+             LEFT JOIN attribution a ON a.conn_id = c.id AND a.rank = 0
              WHERE c.last_at >= ?1
-             GROUP BY c.id
              ORDER BY c.last_open_at
              LIMIT ?2",
         )?;
@@ -501,6 +548,7 @@ impl SqliteStore {
              FROM attribution a
              JOIN conn c ON c.id = a.conn_id AND c.app_id = ?1 AND c.last_at >= ?2
              LEFT JOIN domain d ON d.host = a.host
+             WHERE a.rank = 0
              GROUP BY a.site
              ORDER BY 4 DESC, a.site
              LIMIT ?3",
