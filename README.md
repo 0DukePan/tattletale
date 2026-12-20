@@ -287,7 +287,7 @@ connections, and it does not judge applications — only the domains they contac
 Early but functional: collector, DNS parser, attribution engine, SQLite and
 in-memory stores, HTML receipt, live view, tracker lists, demo mode, purge.
 
-- 183 tests; `cargo clippy --all-targets -- -D warnings` clean
+- 218 tests (2 live tests are `#[ignore]`d); `cargo clippy --all-targets -- -D warnings` clean
 - Verified against live Windows machines, not only against fixtures
 - 72,999 tracker rules from OISD and EasyList; a 110-rule seed works offline
 - [docs/METHODOLOGY.md](docs/METHODOLOGY.md) — how attribution works and where it fails

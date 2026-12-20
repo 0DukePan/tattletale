@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.2] - 2026-12-20
 
 ### Fixed
 
@@ -153,6 +153,6 @@ First release. Windows 10/11, standard user, no elevation.
 - **Unencrypted database.** It contains a record of your traffic and relies on
   the filesystem permissions of your user profile.
 
-[Unreleased]: https://github.com/0DukePan/tattletale/compare/v0.1.1...HEAD
+[0.1.2]: https://github.com/0DukePan/tattletale/releases/tag/v0.1.2
 [0.1.1]: https://github.com/0DukePan/tattletale/releases/tag/v0.1.1
 [0.1.0]: https://github.com/0DukePan/tattletale/releases/tag/v0.1.0
