@@ -27,8 +27,12 @@ All notable changes to this project are documented here. The format follows
   flagged totals were computed from only the top ten displayed rows, so a fleet
   of more than ten applications under-reported. They now come from the store
   totals; the table still shows the top ten.
-- Store contract tests now cover DNS refresh, multi-candidate counting and the
-  rank migration on both backends.
+- **Report flagged counts are no longer truncated.** App rows now carry every
+  site (SQLite capped them at five while the memory store returned all), and the
+  receipt classifies all sites rather than the top twenty, so a flagged site
+  outside the visible top list still counts. The card still displays five chips.
+- Store contract tests now cover DNS refresh, multi-candidate counting, every
+  site returned, and the rank migration on both backends.
 
 ### Added
 

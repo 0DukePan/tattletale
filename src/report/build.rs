@@ -40,7 +40,10 @@ pub fn build(
     let classifier = crate::classify::Classifier::load(Some(&crate::classify::lists_dir()));
 
     let mut apps = store.app_rows(since, 20)?;
-    let mut sites = store.site_rows(since, 20)?;
+    // All sites, not the top twenty: the flagged share is a headline number and
+    // must not quietly ignore a flagged site that ranked 21st. The renderer
+    // takes what it wants to display.
+    let mut sites = store.site_rows(since, usize::MAX)?;
     let events = store.events(since, 50_000)?;
     let health = crate::health::assess(&events);
 

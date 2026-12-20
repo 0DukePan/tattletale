@@ -260,16 +260,56 @@ fn check_multi_candidate_with<S: Store>(mut store: S) {
     assert_eq!(totals.tracked, 2);
 }
 
+/// App rows carry every site, not a display-sized prefix, so the report can
+/// classify all of them when recomputing flagged counts.
+fn check_every_site_is_returned_with<S: Store>(mut store: S) {
+    let samples: Vec<Sample> = (0..6)
+        .map(|i| sample(100 + i, "chrome", &format!("203.0.113.{}", 10 + i), 443))
+        .collect();
+    let connections = store.record(&samples).unwrap();
+    assert_eq!(connections.len(), 6);
+
+    let decisions: Vec<Decision> = connections
+        .iter()
+        .enumerate()
+        .map(|(i, conn)| Decision {
+            conn_id: conn.id,
+            tier: Tier::High,
+            method: "single-candidate".into(),
+            at: 100 + i as i64,
+            attributions: vec![Attribution {
+                conn_id: conn.id,
+                host: format!("s{i}.example"),
+                site: format!("s{i}.example"),
+                tier: Tier::High,
+                method: "single-candidate".into(),
+                at: 100 + i as i64,
+            }],
+        })
+        .collect();
+    store.save_attributions(&decisions).unwrap();
+
+    let apps = store.app_rows(0, 10).unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(
+        apps[0].top_sites.len(),
+        6,
+        "all six sites must be available to the report, not a top-5 prefix"
+    );
+}
+
 #[test]
 fn memory_store_honours_the_contract() {
     check_with(MemoryStore::new());
     check_multi_candidate_with(MemoryStore::new());
+    check_every_site_is_returned_with(MemoryStore::new());
 }
 
 #[test]
 fn sqlite_store_honours_the_contract() {
     check_with(SqliteStore::open_in_memory().expect("in-memory sqlite"));
     check_multi_candidate_with(SqliteStore::open_in_memory().expect("in-memory sqlite"));
+    check_every_site_is_returned_with(SqliteStore::open_in_memory().expect("in-memory sqlite"));
 }
 
 #[test]

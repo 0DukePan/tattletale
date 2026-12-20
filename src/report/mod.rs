@@ -261,7 +261,7 @@ fn app_cards(out: &mut String, model: &ReportModel) {
             out.push_str("<p class=\"muted\">No domain resolved for these connections.</p>\n");
         } else {
             out.push_str("<ul class=\"sites\">\n");
-            for site in row.top_sites.iter() {
+            for site in row.top_sites.iter().take(5) {
                 let chip = category_chip(site.category);
                 // A reverse-DNS answer names the owner of an address, not a
                 // site. Showing "Google" beside "1e100.net" is honest; showing

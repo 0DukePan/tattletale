@@ -483,7 +483,7 @@ impl Store for SqliteStore {
         let mut apps = rows.collect::<Result<Vec<_>, _>>()?;
 
         for app in &mut apps {
-            app.top_sites = self.top_sites_for(app.app.id, since, 5)?;
+            app.top_sites = self.top_sites_for(app.app.id, since)?;
         }
         Ok(apps)
     }
@@ -541,7 +541,7 @@ impl Store for SqliteStore {
 }
 
 impl SqliteStore {
-    fn top_sites_for(&self, app_id: i64, since: i64, limit: usize) -> anyhow::Result<Vec<SiteRow>> {
+    fn top_sites_for(&self, app_id: i64, since: i64) -> anyhow::Result<Vec<SiteRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT a.site, MIN(a.host), COALESCE(d.category, 'unknown'),
                     COALESCE(SUM(c.opens), 0), COALESCE(MAX(a.tier), 0)
@@ -550,10 +550,9 @@ impl SqliteStore {
              LEFT JOIN domain d ON d.host = a.host
              WHERE a.rank = 0
              GROUP BY a.site
-             ORDER BY 4 DESC, a.site
-             LIMIT ?3",
+             ORDER BY 4 DESC, a.site",
         )?;
-        let rows = stmt.query_map(rusqlite::params![app_id, since, limit as i64], |row| {
+        let rows = stmt.query_map(rusqlite::params![app_id, since], |row| {
             Ok(SiteRow {
                 site: row.get(0)?,
                 host: row.get(1)?,
